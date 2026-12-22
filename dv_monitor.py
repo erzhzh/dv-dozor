@@ -21,6 +21,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 
 MSK = timezone(timedelta(hours=3))
@@ -45,6 +46,13 @@ CFG = {
     "daily_hour": 9,
     # сайты Госдепа отвечают скрипту 403, поэтому по умолчанию они не опрашиваются
     "official": False,
+    # справка пишется вручную и сама не обновляется
+    "note_date": "22.12.2026",
+    "note": "Регистрация DV-2027 не открыта, дата не объявлена. Суд 14.12 обязал открыть её "
+            "до 31.12, но 18.12 апелляция приостановила это решение. Документы по приостановке "
+            "стороны подают до 12.01.2027.",
+    "news_ru": "https://news.google.com/rss/search?q=%D0%B3%D1%80%D0%B8%D0%BD+%D0%BA%D0%B0%D1%80%D1%82+"
+               "%D0%BB%D0%BE%D1%82%D0%B5%D1%80%D0%B5%D1%8F+when:14d&hl=ru&gl=RU&ceid=RU:ru",
     "opening_regex": r"(?=.*(\bDV\b|DV-20\d\d|diversity|green card))"
                      r"(?=.*(registration|entry period|lottery|entries|applications?))"
                      r"(?=.*\b(opens?|opened|opening|begins?|began|begun|starts?|started|announc\w+)\b)",
@@ -138,6 +146,20 @@ def feed_items(body):
         link = f.get("link", "")
         out.append((f.get("id") or f.get("guid") or link, f.get("title") or "Новая запись", link))
     return out
+
+
+def latest_news(url, limit=5):
+    """[(дд.мм, заголовок, ссылка)], сначала самые новые."""
+    try:
+        rows = []
+        for item in ET.fromstring(fetch(url)).iter("item"):
+            when = parsedate_to_datetime(item.findtext("pubDate"))
+            rows.append((when, item.findtext("title", ""), item.findtext("link", "")))
+        rows.sort(key=lambda r: r[0], reverse=True)
+        return [(f"{w.astimezone(MSK):%d.%m}", t, u) for w, t, u in rows[:limit]]
+    except Exception as e:
+        print("новости:", type(e).__name__, file=sys.stderr)
+        return []
 
 
 def anchor(title, url):
@@ -274,27 +296,34 @@ class Bot:
                 self.s["reminded"] += [f"{kind}:{self.s[kind]}:{n}" for n in due]
                 self.queue(text.format(n=left, d=self.s[kind]), critical=True, chats=chats)
 
-    def digest(self, now, headlines=()):
-        entry = {"closed": "🔴 закрыта", "open": "🟢 похоже, открыта"}.get(self.s.get("entry"), "🟡 неизвестно")
-        if not CFG["official"]:
-            entry = f"проверьте вручную: {CFG['entry_url']}"
-        lines = [f"<b>Статус DV на {fmt(now)} МСК</b>", f"Регистрация: {entry}"]
+    def digest(self, now, headlines=None):
+        if headlines is None:
+            headlines = latest_news(CFG["news_ru"])
+        lines = [f"<b>DV-2027: сводка на {fmt(now)} МСК</b>", ""]
+        if CFG["official"] and self.s.get("entry"):
+            lines.append("Форма подачи: " + ("🔴 закрыта" if self.s["entry"] == "closed" else "🟢 похоже, открыта"))
+        if CFG["note"]:
+            lines.append(f"<b>Положение на {CFG['note_date']}</b> (справка, сама не обновляется):\n{html.escape(CFG['note'])}")
+        lines += ["", f"Проверить самому: {CFG['entry_url']}"]
         if self.s.get("deadline"):
-            lines.append(f"Окно закрывается: {self.s['deadline']}")
+            left = (date.fromisoformat(self.s["deadline"]) - datetime.fromtimestamp(now, MSK).date()).days
+            lines.append(f"⏳ Окно закрывается {self.s['deadline']} (осталось {left} дн.)")
         recent = [t for ts, t in self.s["log"] if now - ts <= 86400]
-        lines += ["", "<b>За сутки:</b>"] + ([f"• {t}" for t in recent[-6:]] or ["• без изменений"])
-        lines += ["", "<b>Последнее успешное чтение:</b>"]
-        for key, h in self.s["health"].items():
-            host = urllib.parse.urlparse(key).netloc.replace("www.", "")
-            page = key.rstrip("/").rsplit("/", 1)[-1]
-            lines.append(f"{'⚠️' if h['ok'] != h['since'] else '✓'} {html.escape(host)} "
-                         f"{html.escape(page[:30] if page != host else '')}: {fmt(h['ok'])}")
+        if recent:
+            lines += ["", "<b>Новое за сутки:</b>"] + [f"• {t}" for t in recent[-5:]]
         if headlines:
-            lines += ["", "<b>СМИ (не официально):</b>"]
-            for _, title, url in headlines[:4]:
-                item = "• " + anchor(title, url)
-                if len("\n".join(lines + [item])) < 3900:
+            lines += ["", "<b>Свежие новости</b> (СМИ, не официально):"]
+            for day, title, url in headlines[:5]:
+                item = f"• {day} " + anchor(title, url)
+                if len("\n".join(lines + [item])) < 3800:
                     lines.append(item)
+        else:
+            lines += ["", "Новости сейчас не загрузились."]
+        skip = [] if CFG["official"] else [CFG["entry_url"], *CFG["news_pages"]]
+        broken = [urllib.parse.urlparse(k).netloc for k, h in self.s["health"].items()
+                  if k not in skip and h["ok"] != h["since"]]
+        if broken:
+            lines += ["", "⚠️ Бот не читает: " + html.escape(", ".join(sorted(set(broken))))]
         return "\n".join(lines)
 
     # ---------- цикл ----------
@@ -341,10 +370,7 @@ class Bot:
             results.append((CFG["court_feed"], items, CFG["court_interval"], "⚖️ <b>Новое в апелляционном деле</b>"))
         local = datetime.fromtimestamp(now, MSK)
         daily = local.hour >= CFG["daily_hour"] and self.s.get("daily") != local.date().isoformat()
-        news = []
-        if daily:
-            raw = safe(fetch, CFG["headlines_rss"])
-            news = (safe(feed_items, raw) if raw is not None else None) or []
+        news = latest_news(CFG["news_ru"]) if daily else []
 
         with self.lock:
             if entry_due:
