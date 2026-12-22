@@ -1,0 +1,79 @@
+name: DV monitor
+
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"   # каждые 5 минут, не в начале часа
+  workflow_dispatch:            # кнопка Run workflow
+
+permissions:
+  contents: write               # только для ежемесячной отметки активности
+
+concurrency:
+  group: dv-monitor
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      STATE_FILE: state/state.json
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Восстановить состояние
+        uses: actions/cache/restore@v5
+        with:
+          path: state.enc
+          key: dv-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: dv-state-
+
+      - name: Расшифровать состояние
+        run: |
+          mkdir -p state
+          if [ -f state.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:BOT_TOKEN -in state.enc -out state/state.json \
+              || { echo "::warning::Состояние не расшифровано, начинаем заново"; rm -f state/state.json; }
+          fi
+
+      - name: Проверка и отправка
+        env:
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: python3 dv_monitor.py --once
+
+      - name: Зашифровать состояние
+        if: always()
+        run: |
+          if [ -f state/state.json ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:BOT_TOKEN -in state/state.json -out state.enc
+          fi
+
+      - name: Сохранить состояние
+        if: always() && hashFiles('state.enc') != ''
+        uses: actions/cache/save@v5
+        with:
+          path: state.enc
+          key: dv-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Копии изменившихся страниц
+        if: always() && hashFiles('state/snapshots/*') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: snapshots-${{ github.run_id }}
+          path: state/snapshots/
+
+      - name: Не дать GitHub отключить расписание
+        if: always()
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 30*86400 )) ]; then
+            git -c user.name=dv-bot -c user.email=dv-bot@users.noreply.github.com \
+              commit --allow-empty -m "keepalive"
+            git push
+          fi
