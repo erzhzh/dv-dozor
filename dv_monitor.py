@@ -43,6 +43,11 @@ CFG = {
     "court_interval": 3600,
     "headlines_rss": "https://news.google.com/rss/search?q=DV-2027+diversity+visa+lottery+when:7d&hl=en-US&gl=US&ceid=US:en",
     "daily_hour": 9,
+    # сайты Госдепа отвечают скрипту 403, поэтому по умолчанию они не опрашиваются
+    "official": False,
+    "opening_regex": r"(?=.*(\bDV\b|DV-20\d\d|diversity|green card))"
+                     r"(?=.*(registration|entry period|lottery|entries|applications?))"
+                     r"(?=.*\b(opens?|opened|opening|begins?|began|begun|starts?|started|announc\w+)\b)",
     "alarm_repeat": 10800,
     "day_from": 9,
     "day_to": 23,
@@ -271,6 +276,8 @@ class Bot:
 
     def digest(self, now, headlines=()):
         entry = {"closed": "🔴 закрыта", "open": "🟢 похоже, открыта"}.get(self.s.get("entry"), "🟡 неизвестно")
+        if not CFG["official"]:
+            entry = f"проверьте вручную: {CFG['entry_url']}"
         lines = [f"<b>Статус DV на {fmt(now)} МСК</b>", f"Регистрация: {entry}"]
         if self.s.get("deadline"):
             lines.append(f"Окно закрывается: {self.s['deadline']}")
@@ -308,10 +315,17 @@ class Bot:
             nxt[key] = now + interval
             return True
 
-        entry_due = due("entry", CFG["entry_interval"])
+        entry_due = CFG["official"] and due("entry", CFG["entry_interval"])
         body = safe(fetch, CFG["entry_url"]) if entry_due else None
         results = []
-        if due("news", CFG["news_interval"]):
+        if not CFG["official"]:
+            for url in [CFG["entry_url"], *CFG["news_pages"]]:
+                self.s["health"].pop(url, None)
+        signals = None
+        if not CFG["official"] and due("signals", CFG["news_interval"]):
+            raw = safe(fetch, CFG["headlines_rss"])
+            signals = (safe(feed_items, raw) if raw is not None else None) or []
+        if CFG["official"] and due("news", CFG["news_interval"]):
             for url in CFG["news_pages"]:
                 raw = safe(fetch, url)
                 rx = re.compile(CFG["news_regex"], re.I)
@@ -341,6 +355,16 @@ class Bot:
                     self.s["seen"].setdefault(key, [])
                 else:
                     self.on_items(key, items, interval, label, now)
+            if signals is not None:
+                rx = re.compile(CFG["opening_regex"], re.I)
+                hits = [(t, t, u) for _, t, u in signals if rx.search(t)] or [("-", "", "")]
+                if signals and hits[0][0] == "-":
+                    self.health(CFG["headlines_rss"], True, CFG["news_interval"], now)
+                    self.s["seen"].setdefault(CFG["headlines_rss"], [])
+                else:
+                    self.on_items(CFG["headlines_rss"], hits if signals else None, CFG["news_interval"],
+                                  "🚨 <b>СМИ пишут о старте регистрации DV</b> (не подтверждено). "
+                                  f"Проверьте сами: {CFG['entry_url']}", now)
             self.remind(now)
             if daily:
                 self.queue(self.digest(now, news))
@@ -397,7 +421,9 @@ class Bot:
         with self.lock:
             batch = list(self.s["outbox"])
         for m in batch:
-            failed = [c for c in m["chats"] if not self.send_one(c, m["text"], m["button"])]
+            # получатели, которых уже нет в CHAT_ID (например, исправленная опечатка), отбрасываются
+            failed = [c for c in m["chats"] if c in self.chats
+                      and not self.send_one(c, m["text"], m["button"])]
             if failed and m["critical"] and not m["mailed"]:
                 m["mailed"] = self.mail(m["text"])
             with self.lock:
